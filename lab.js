@@ -2,6 +2,8 @@
 (() => {
 const $=id=>document.getElementById(id), ids=['a','b','c'], labels={a:'Mara Vale',b:'Elias Vale',c:'Nora Vale'}, uid=()=>crypto.randomUUID(), now=()=>new Date().toISOString();
 const W=uid(), short=W.slice(0,8), DB='CB-Multi-Window-Test-Lab-alpha1', MARK='cb-lab-marker.json', VERSION='1';
+const SESSION_LOCK='CB-Multi-Window-Test-Lab-alpha1:reset-guard';
+let releaseSession=null, sessionTask=null;
 let db, cfg=null, channel=null, record='a', base=null, remote=null, dirty=false, busy=false, fault=null, sim=false, connected=false, journalQueue=Promise.resolve(), journalBroken=false, logQueue=Promise.resolve(), booted=false, refreshPending=false;
 const params=new URLSearchParams(location.hash.slice(1)); if(ids.includes(params.get('record')))record=params.get('record');
 $('record').value=record; $('windowLabel').textContent=`WINDOW ${short}`;
@@ -19,7 +21,40 @@ function errText(e){return e?.name==='AbortError'?'Selection or operation cancel
 function draft(){return {name:$('name').value,notes:$('notes').value};}
 function journalPayload(){return {window:W,record,baseRaw:base?.raw??null,baseRevision:base?.value?.revision??null,draft:draft(),updated:now()};}
 function queueJournal(){if(!cfg||!base||!dirty)return Promise.resolve();const k=jkey(),v=journalPayload();$('journalStatus').textContent='Draft journal: recording…';journalQueue=journalQueue.catch(()=>{}).then(()=>put(k,v)).then(()=>{journalBroken=false;$('journalStatus').textContent='Draft journal: recorded in this browser';announce('draft');}).catch(e=>{journalBroken=true;$('journalStatus').textContent='Draft journal FAILED — keep this window open and download recovery.';note('Browser draft journal failed: '+errText(e),true);});return journalQueue;}
-function editorUI(){const active=!!cfg&&!!base;for(const id of ['name','notes'])$(id).disabled=!active||busy;$('record').disabled=!active||busy;$('save').disabled=!active||busy||!dirty||!!remote;$('refresh').disabled=!active||busy;$('useRemote').disabled=busy;$('rebase').disabled=busy;$('newLab').disabled=busy||!!cfg||!booted;$('retry').disabled=!cfg||busy;$('open').disabled=!cfg||busy;for(const id of ['offline','online','abortWrite','badRead','verify','backup','recovery','recoveryDownload','draftsRefresh','logDownload'])$(id).disabled=!cfg||busy; $('revision').textContent=base?`Revision ${base.value.revision}`:'No record';$('editorStatus').textContent=remote?'Conflict — your draft is retained.':dirty?'Unsaved changes':base?'Saved version loaded':'Not connected';$('conflict').hidden=!remote;if(remote)$('remote').textContent=`Saved revision ${remote.value.revision}\n${remote.value.name}\n${remote.value.notes}`;$('faultStatus').textContent=(sim?'Simulated storage unavailable. ':'')+(fault?`Next save fault: ${fault}`:'No one-shot fault armed.');}
+// Hold a shared lock for the lifetime of each upgraded lab window. Reset requires
+// exclusive access, so no other upgraded window can retain a live folder handle.
+async function joinSession(){
+  let ready,failed;
+  const acquired=new Promise((res,rej)=>{ready=res;failed=rej;});
+  sessionTask=navigator.locks.request(SESSION_LOCK,{mode:'shared'},()=>new Promise(release=>{releaseSession=release;ready();}));
+  sessionTask.catch(failed);
+  await acquired;
+}
+async function leaveSession(){if(releaseSession){releaseSession();releaseSession=null;}if(sessionTask)await sessionTask;sessionTask=null;}
+async function clearAll(){
+  if(!confirm('Clear ALL Test Lab browser data, including linked folders, unsaved drafts, cached records, diagnostics and simulated failures? Files and folders on your computer or USB will NOT be deleted. Download anything you want to keep first. Close every other Test Lab window (including older versions) before continuing.'))return;
+  await navigator.locks.request(SESSION_LOCK+':intent',{mode:'exclusive',ifAvailable:true},async intent=>{
+  if(!intent)throw Error('A reset is already being attempted in another window. Close the other window before retrying.');
+  await Promise.all([journalQueue,logQueue]);
+  await leaveSession();
+  try{
+    await navigator.locks.request(SESSION_LOCK,{mode:'exclusive',ifAvailable:true},async guard=>{
+      if(!guard)throw Error('Close all other Test Lab windows, then try Clear All again. Nothing was cleared.');
+      // Clear only the existing Alpha 1 database store, not other origin storage.
+      await tx('readwrite',s=>s.clear());
+      channel?.close();channel=null;cfg=null;base=null;remote=null;dirty=false;fault=null;sim=false;connected=false;journalBroken=false;refreshPending=false;
+      record='a';$('record').value=record;$('name').value='';$('notes').value='';$('remote').textContent='';$('drafts').textContent='No drafts loaded.';$('log').replaceChildren();
+      $('path').textContent='No test library connected.';$('journalStatus').textContent='Draft journal: not connected.';
+      history.replaceState(null,'',location.pathname+location.search);
+      state('No test library');
+      const remaining=await tx('readonly',s=>s.count());
+      if(remaining!==0)throw Error('Reset could not be verified. Reload the lab before continuing.');
+      note('All Test Lab browser data cleared. Folder links removed; files on disk were not changed. Choose Create test library to start again.');
+    });
+  }finally{await joinSession();}
+  });
+}
+function editorUI(){const active=!!cfg&&!!base;for(const id of ['name','notes'])$(id).disabled=!active||busy;$('record').disabled=!active||busy;$('save').disabled=!active||busy||!dirty||!!remote;$('refresh').disabled=!active||busy;$('useRemote').disabled=busy;$('rebase').disabled=busy;$('newLab').disabled=busy||!!cfg||!booted;$('clearAll').disabled=busy||!booted||!db||!releaseSession;$('retry').disabled=!cfg||busy;$('open').disabled=!cfg||busy;for(const id of ['offline','online','abortWrite','badRead','verify','backup','recovery','recoveryDownload','draftsRefresh','logDownload'])$(id).disabled=!cfg||busy; $('revision').textContent=base?`Revision ${base.value.revision}`:'No record';$('editorStatus').textContent=remote?'Conflict — your draft is retained.':dirty?'Unsaved changes':base?'Saved version loaded':'Not connected';$('conflict').hidden=!remote;if(remote)$('remote').textContent=`Saved revision ${remote.value.revision}\n${remote.value.name}\n${remote.value.notes}`;$('faultStatus').textContent=(sim?'Simulated storage unavailable. ':'')+(fault?`Next save fault: ${fault}`:'No one-shot fault armed.');}
 async function action(fn){if(busy)return;busy=true;editorUI();try{await fn();}catch(e){note(errText(e),true);log('Operation failed',e?.name||'Error',true);}finally{busy=false;editorUI();if(refreshPending){refreshPending=false;queueMicrotask(()=>{if(!busy)action(()=>loadCurrent());else refreshPending=true;});}}}
 const encode=o=>JSON.stringify(o,null,2)+'\n';
 async function readText(dir,name){return (await (await dir.getFileHandle(name)).getFile()).text();}
@@ -41,7 +76,7 @@ async function snapshotDisk(){return lock(async()=>{await checkDisk();const reco
 async function recoverySnapshot(){await queueJournal();const all=await entries(key(''));const records=all.filter(([k])=>k.startsWith(key('cache:'))).map(([,v])=>v.value);const drafts=all.filter(([k])=>k.startsWith(key('draft:'))).map(([k,v])=>({journalKey:k,...v}));if(dirty){const k=jkey(),v={journalKey:k,...journalPayload()};const i=drafts.findIndex(x=>x.journalKey===k);if(i<0)drafts.push(v);else drafts[i]=v;}return {kind:'cb-lab-recovery-snapshot',lab:cfg.id,time:now(),note:'Last verified records and separately retained drafts. Other windows may have newer unjournaled text. Not a live library.',records,drafts};}
 async function renderDrafts(){if(!cfg)return;const all=await entries(key('draft:'));const box=$('drafts');box.replaceChildren();if(!all.length){box.textContent='No journaled drafts.';return;}for(const [k,v] of all){const row=document.createElement('div');row.className='draft';const desc=document.createElement('span');desc.textContent=`${labels[v.record]||v.record} · ${v.window.slice(0,8)} · base r${v.baseRevision??'?'} · ${new Date(v.updated).toLocaleTimeString()}${k===jkey()?' (this editor)':''}`;const b=document.createElement('button');b.textContent='Load draft';b.disabled=k===jkey();b.onclick=()=>action(async()=>{if(!confirm('Load this recovery draft? Your current unsaved draft, if any, will be retained separately.'))return;if(dirty){await queueJournal();if(journalBroken)throw Error('Could not preserve current draft.');await put(key(`draft:archive-${uid()}:${record}`),journalPayload());}record=v.record;$('record').value=record;location.hash=new URLSearchParams({lab:cfg.id,record}).toString();base=v.baseRaw?parseRecord(v.baseRaw,record):null;if(!base)throw Error('Recovery draft has no valid base.');remote=null;$('name').value=v.draft.name;$('notes').value=v.draft.notes;dirty=true;await queueJournal();await loadCurrent();note(remote?'Recovered draft loaded; review the conflicting saved version.':'Recovered draft loaded. Review before saving.');log('Recovery draft loaded',record);});row.append(desc,b);box.append(row);}}
 async function toggleSimulation(v){await put(key('sim'),v);sim=v;announce('simulation');log(v?'Simulated disconnect':'Simulation ended');await loadCurrent();}
-$('newLab').onclick=()=>action(createLab);$('retry').onclick=()=>action(async()=>{if(cfg.handle.requestPermission){const result=await cfg.handle.requestPermission({mode:'readwrite'});if(result!=='granted')throw Error('Folder permission not granted.');}await loadCurrent({initial:true});});
+$('clearAll').onclick=()=>action(clearAll);$('newLab').onclick=()=>action(createLab);$('retry').onclick=()=>action(async()=>{if(cfg.handle.requestPermission){const result=await cfg.handle.requestPermission({mode:'readwrite'});if(result!=='granted')throw Error('Folder permission not granted.');}await loadCurrent({initial:true});});
 $('open').onclick=()=>{const url=new URL(location.href);url.hash=new URLSearchParams({lab:cfg.id,record}).toString();const p=window.open(url.href,'_blank','popup,width=1050,height=850');if(!p)note('Popup blocked. Allow popups for this test site and try again.',true);else log('Opened another window',record);};
 $('record').onchange=e=>action(()=>selectRecord(e.target.value));for(const id of ['name','notes'])$(id).oninput=()=>{dirty=true;editorUI();queueJournal();};$('save').onclick=()=>action(save);$('refresh').onclick=()=>action(()=>loadCurrent());$('useRemote').onclick=()=>action(()=>resolve(true));$('rebase').onclick=()=>action(()=>resolve(false));
 $('offline').onclick=()=>action(()=>toggleSimulation(true));$('online').onclick=()=>action(()=>toggleSimulation(false));$('abortWrite').onclick=()=>{fault='abort';editorUI();log('Armed interrupted write');};$('badRead').onclick=()=>{fault='readback';editorUI();log('Armed failed verification');};
@@ -50,5 +85,5 @@ $('recoveryDownload').onclick=()=>action(async()=>{const s=await recoverySnapsho
 $('recovery').onclick=()=>action(async()=>{const target=await showDirectoryPicker({mode:'readwrite',id:'cb-lab-recovery',startIn:'documents'});const s=await recoverySnapshot();const folder=`CB Lab Recovery ${now().replace(/[:.]/g,'-')} ${uid().slice(0,8)}`;const h=await target.getDirectoryHandle(folder,{create:true});await verifiedWrite(h,'recovery.json',encode(s));note(`Recovery saved and verified in ${folder}: ${s.drafts.length} draft copies. Original lab unchanged.`);log('Recovery folder verified',`${s.drafts.length} drafts`);});
 $('draftsRefresh').onclick=()=>action(renderDrafts);$('logDownload').onclick=()=>action(async()=>{await logQueue;const all=await entries(key('log:'));download('CB-Lab-Diagnostic-Log.json',{kind:'cb-lab-diagnostics',version:VERSION,lab:cfg.id,events:all.map(([,v])=>v)});});
 window.addEventListener('focus',()=>{if(cfg&&!busy)action(()=>loadCurrent());});window.addEventListener('beforeunload',e=>{if(dirty||busy){e.preventDefault();e.returnValue='';}});document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();if(!$('save').disabled)action(save);}});
-(async()=>{try{if(!window.isSecureContext||!navigator.locks||!window.BroadcastChannel||!window.showDirectoryPicker)throw Error('This lab needs current Edge or Chrome on HTTPS or localhost, with File System Access and Web Locks.');db=await idb();const requested=params.get('lab');const c=await get(requested?`config:${requested}`:'active');if(c)await attach(c);else{if(requested)throw Error('This window cannot locate the requested test library. Open the original lab page.');state('No test library');}booted=true;}catch(e){note(errText(e),true);state('Not ready');}finally{editorUI();}})();editorUI();
+(async()=>{try{if(!window.isSecureContext||!navigator.locks||!window.BroadcastChannel||!window.showDirectoryPicker)throw Error('This lab needs current Edge or Chrome on HTTPS or localhost, with File System Access and Web Locks.');await joinSession();db=await idb();booted=true;const requested=params.get('lab');const c=await get(requested?`config:${requested}`:'active');if(c)await attach(c);else{if(requested)throw Error('This window cannot locate the requested test library. Open the original lab page.');state('No test library');}booted=true;}catch(e){note(errText(e),true);state('Not ready');}finally{editorUI();}})();editorUI();
 })();
